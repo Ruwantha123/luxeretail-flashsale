@@ -1,0 +1,295 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: EEI6369 Case Study 4 - LuxeRetail student flash sale
+Parameters:
+  InventoryImage:
+    Type: String
+  OrderImage:
+    Type: String
+  BudgetEmail:
+    Type: String
+    Default: ''
+  MonthlyBudget:
+    Type: Number
+    Default: 10
+Conditions:
+  HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, '']]
+Globals:
+  Function:
+    MemorySize: 1024
+    Timeout: 20
+    Tracing: Active
+    Architectures: [x86_64]
+    Tags:
+      Project: LuxeRetail
+      Environment: StudentDemo
+Resources:
+  RetailApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Cors:
+        AllowOrigin: "'*'"
+        AllowHeaders: "'Content-Type,X-Admin-Token'"
+        AllowMethods: "'GET,POST,PUT,OPTIONS'"
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          MetricsEnabled: true
+          ThrottlingRateLimit: 50
+          ThrottlingBurstLimit: 100
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: sku, AttributeType: S}]
+      KeySchema: [{AttributeName: sku, KeyType: HASH}]
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+      Tags: [{Key: Project, Value: LuxeRetail}]
+  OrderTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: orderId, AttributeType: S}]
+      KeySchema: [{AttributeName: orderId, KeyType: HASH}]
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+      Tags: [{Key: Project, Value: LuxeRetail}]
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  OrderQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 120
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+  AdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Demo admin token; do not expose it in the frontend or repository.
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags: [{Key: Project, Value: LuxeRetail}]
+  InventoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-inventory"
+      PackageType: Image
+      ImageUri: !Ref InventoryImage
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms: [!Ref InventoryErrors]
+      Environment:
+        Variables:
+          MAIN_CLASS: lk.ousl.luxeretail.InventoryApplication
+          INVENTORY_TABLE: !Ref InventoryTable
+          ADMIN_SECRET: !Ref AdminSecret
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref InventoryTable}
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AdminSecret
+      Events:
+        ReadInventory:
+          Type: Api
+          Properties: {RestApiId: !Ref RetailApi, Path: '/inventory/{sku}', Method: GET}
+        UpdateInventory:
+          Type: Api
+          Properties: {RestApiId: !Ref RetailApi, Path: '/inventory/{sku}', Method: PUT}
+  OrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-orders"
+      PackageType: Image
+      ImageUri: !Ref OrderImage
+      AutoPublishAlias: live
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms: [!Ref OrderErrors]
+      Environment:
+        Variables:
+          MAIN_CLASS: lk.ousl.luxeretail.OrderApplication
+          ORDER_TABLE: !Ref OrderTable
+          ORDER_QUEUE_URL: !Ref OrderQueue
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref OrderTable}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt OrderQueue.QueueName}
+      Events:
+        CreateOrder:
+          Type: Api
+          Properties: {RestApiId: !Ref RetailApi, Path: /orders, Method: POST}
+        GetOrder:
+          Type: Api
+          Properties: {RestApiId: !Ref RetailApi, Path: '/orders/{id}', Method: GET}
+  OrderWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      PackageType: Image
+      ImageUri: !Ref OrderImage
+      ImageConfig:
+        Command: [lk.ousl.luxeretail.OrderWorker]
+      Environment:
+        Variables:
+          ORDER_TABLE: !Ref OrderTable
+          INVENTORY_TABLE: !Ref InventoryTable
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref OrderTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref InventoryTable}
+        - SQSPollerPolicy: {QueueName: !GetAtt OrderQueue.QueueName}
+      Events:
+        Orders:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderQueue.Arn
+            BatchSize: 1
+            ScalingConfig: {MaximumConcurrency: 5}
+  InventoryErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Sub "${AWS::StackName}-inventory"}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  OrderErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Sub "${AWS::StackName}-orders"}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  QueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Oldest pending order exceeds 60 seconds
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions: [{Name: QueueName, Value: !GetAtt OrderQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 60
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      VersioningConfiguration: {Status: Enabled}
+      Tags: [{Key: Project, Value: LuxeRetail}]
+  ArchiveBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: HistoricalExports
+            Prefix: archive/
+            Status: Enabled
+            Transitions:
+              - {StorageClass: STANDARD_IA, TransitionInDays: 30}
+              - {StorageClass: DEEP_ARCHIVE, TransitionInDays: 180}
+      Tags: [{Key: Project, Value: LuxeRetail}]
+  CloudFrontAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  WebsiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_All
+        Origins:
+          - Id: website
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt CloudFrontAccess.Id
+            S3OriginConfig: {OriginAccessIdentity: ''}
+        DefaultCacheBehavior:
+          TargetOriginId: website
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+  WebsitePolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub '${WebsiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${WebsiteDistribution}'
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-monthly'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref MonthlyBudget, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${RetailApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/prod'
+  WebsiteUrl:
+    Value: !Sub 'https://${WebsiteDistribution.DomainName}'
+  WebsiteBucket:
+    Value: !Ref WebsiteBucket
+  DistributionId:
+    Value: !Ref WebsiteDistribution
+  InventoryTable:
+    Value: !Ref InventoryTable
+  OrderTable:
+    Value: !Ref OrderTable
+  AdminSecret:
+    Value: !Ref AdminSecret
+  ArchiveBucket:
+    Value: !Ref ArchiveBucket
