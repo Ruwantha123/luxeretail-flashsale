@@ -32,14 +32,14 @@ jobs:
           docker build -t luxeretail-inventory:ci inventory-api
           docker build -t luxeretail-order:ci order-api
       - name: Trivy inventory scan
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.33.1
         with:
           image-ref: luxeretail-inventory:ci
           severity: HIGH,CRITICAL
           exit-code: '1'
           format: table
       - name: Trivy order scan
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.33.1
         with:
           image-ref: luxeretail-order:ci
           severity: HIGH,CRITICAL
