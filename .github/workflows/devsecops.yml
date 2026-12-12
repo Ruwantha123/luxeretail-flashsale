@@ -26,8 +26,8 @@ jobs:
           SONAR_HOST_URL: https://sonarcloud.io
         run: |
           mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
-            -Dsonar.projectKey="wathilawijesinghe_luxeretail-flashsale" \
-            -Dsonar.organization="wathilawijesinghe" \
+            -Dsonar.projectKey="ruwantha123-luxeretail-flashsale" \
+            -Dsonar.organization="ruwantha123-luxeretail" \
             -Dsonar.qualitygate.wait=true
       - name: Build both Lambda containers
         run: |
